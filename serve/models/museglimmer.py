@@ -639,13 +639,6 @@ class GlimmerParser:
             if not more:
                 return out
 
-    @staticmethod
-    def _is_plain_call_text(buf: str) -> bool:
-        """True when a call-state buffer holds ordinary text rather than an open or partial `<atem:` tag."""
-        s = _unmark(buf).lstrip()
-        return (bool(s) and not CALLS.startswith(s) and not _INVOKE_START.startswith(s)
-                and CALLS not in s and _INVOKE_START not in s)
-
     def finish(self, capped: bool = False) -> list[Event]:
         """An uncapped empty tool message can be a bare call. An incomplete invoke stays cut off,
         with its streamed arguments left open."""
@@ -658,10 +651,6 @@ class GlimmerParser:
                 body = self.buf.replace(M_MESSAGE, MESSAGE)
                 if parse_calls(body, self.tools):
                     self._emit_calls(out, body)
-                elif not capped and not self.block_called and self._is_plain_call_text(body):
-                    out.append(self._emit_text("content", _unmark(body)))
-            elif not capped and not self.block_called and self._is_plain_call_text(self.buf):
-                out.append(self._emit_text("content", _unmark(self.buf)))
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(self._emit_text(self.state, _unmark(self.buf)))

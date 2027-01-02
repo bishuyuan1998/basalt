@@ -380,30 +380,6 @@ class ThinkingWrapUp(unittest.TestCase):
         self.assertEqual(done2["finish"], "stop")
         self.assertIn(("call", "final", {"ok": True}), merged(events2))
 
-    def test_plain_text_to_unknown_or_tool_recipient_survives_stop_token_finish(self):
-        from serve.models.museglimmer import GlimmerParser
-        from serve.tests.test_museglimmer_dialect import written
-
-        # Service breaks on stop_ids (EOT) and calls parser.finish(capped=False) without feeding EOT.
-        reply = " to=self" + MESSAGE + "plan" + EOM + START + "assistant to=unknown_chan" + MESSAGE + "Fallback text." + EOT
-        _, events, done = self._run([reply], tools=WEATHER, reasoning_budget=0, max_new=300)
-        self.assertEqual(done["finish"], "stop")
-        self.assertEqual(self._text(events, "content"), "Fallback text.")
-
-        # Direct parser check for both stream_tools modes: plain text flushes on uncapped finish,
-        # while capped finish or partial `<atem:` markup stays suppressed.
-        for stream_tools in (True, False):
-            with self.subTest(stream_tools=stream_tools):
-                p = GlimmerParser(True, WEATHER, stream_tools=stream_tools)
-                evs = p.feed(written(" to=unknown_chan" + MESSAGE + "Fallback text.")) + p.finish(capped=False)
-                self.assertEqual([(e.kind, e.phase, e.text) for e in evs], [("content", "final_answer", "Fallback text.")])
-
-                p_cap = GlimmerParser(True, WEATHER, stream_tools=stream_tools)
-                self.assertEqual(p_cap.feed(written(" to=unknown_chan" + MESSAGE + "Fallback text.")) + p_cap.finish(capped=True), [])
-
-                p_cut = GlimmerParser(True, WEATHER, stream_tools=stream_tools)
-                self.assertEqual(p_cut.feed(written(" to=get_weather" + MESSAGE + "<atem:func")) + p_cut.finish(capped=False), [])
-
     def test_commentary_followed_by_tool_recipient_plain_text_splits_phases(self):
         from serve.api.response_events import Assembler
         from serve.models.museglimmer import GlimmerParser
