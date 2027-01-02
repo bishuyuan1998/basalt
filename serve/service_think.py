@@ -17,6 +17,7 @@ _SPAN_REPEAT_PCT = 75       # repeated character share (%) over lines/blocks/rec
 _LINE_MIN_COUNT = 8         # minimum completed non-empty lines in the trailing window for row-progress check
 _BLOCK_MIN_COUNT = 4        # minimum multi-line paragraphs or indented records for block-progress check
 _FLAT_RECORD_MIN_COUNT = 2  # minimum single-line {...} records or ;-statements in the trailing window
+_REC_MAX_DEPTH = 8          # bound active nested {...} hash stack per single-line reply
 _DIGEST_BYTES = 12          # 96-bit blake2b digest per unit: O(1) memory with no length truncation blindspot
 _WS_BUF_MAX = 64            # bound pending internal whitespace between non-whitespace runs on a single span
 _LONG_CHECK_STRIDE = 32     # amortize lazy longer-span confirmation while 5-grams stay saturated
@@ -209,8 +210,10 @@ class ThinkWatch:
         self._line_sh = _SpanHash()
         self._lines: deque[tuple[int, int, bool, int, bytes]] = deque(maxlen=self._span)  # (tok_n, ind, closer, len, dig)
         self._rec_depth = 0
-        self._rec_sh = _SpanHash()
-        self._records: deque[tuple[int, int, bytes]] = deque(maxlen=self._span)           # (tok_n, len, dig) for {...}
+        self._rec_stack: list[_SpanHash] = []                                             # bounded <= _REC_MAX_DEPTH
+        self._in_str = False
+        self._str_esc = False
+        self._records: deque[tuple[int, int, int, bytes]] = deque(maxlen=self._span)      # (tok_n, depth, len, dig)
         self._stmt_sh = _SpanHash()
         self._stmts: deque[tuple[int, int, bytes]] = deque(maxlen=self._span)             # (tok_n, len, dig) for ;
         self._long_checked_at = -_LONG_CHECK_STRIDE
@@ -274,9 +277,11 @@ class ThinkWatch:
                 self._line_sh.feed(seg)
             ind, is_closer, ch_len, dig = self._line_sh.finish()
             self._lines.append((self._tok_n, ind, is_closer, ch_len, dig))
-        if self._rec_depth:
+        if self._rec_depth or self._in_str:
             self._rec_depth = 0
-            self._rec_sh.reset()
+            self._rec_stack.clear()
+            self._in_str = False
+            self._str_esc = False
         if self._stmt_sh.started:
             self._stmt_sh.reset()
         if parts[-1]:
@@ -286,29 +291,61 @@ class ThinkWatch:
             self._lines.popleft()
 
     def _feed_flat_units(self, seg: str) -> None:
-        """Track single-line {...} records and ;-delimited statements via streaming hashes (no length cap)."""
-        has_brace = "{" in seg or "}" in seg or self._rec_depth
-        has_semi = ";" in seg
-        if not has_brace and not has_semi:
+        """Track single-line {...} records (including nested objects) and ;-statements, ignoring quoted delimiters."""
+        if (not self._rec_depth and not self._in_str
+                and "{" not in seg and "}" not in seg and ";" not in seg and '"' not in seg):
             self._stmt_sh.feed(seg)
             return
         i = 0
         n = len(seg)
+        stack = self._rec_stack
         while i < n:
+            if self._in_str:
+                j = i
+                while j < n:
+                    c = seg[j]
+                    if self._str_esc:
+                        self._str_esc = False
+                    elif c == "\\":
+                        self._str_esc = True
+                    elif c == '"':
+                        j += 1
+                        self._in_str = False
+                        break
+                    j += 1
+                chunk = seg[i:j]
+                if stack:
+                    for sh in stack:
+                        sh.feed(chunk)
+                else:
+                    self._stmt_sh.feed(chunk)
+                i = j
+                continue
             ch = seg[i]
-            if ch == "{":
-                if self._rec_depth == 0:
-                    self._rec_sh.reset()
+            if ch == '"':
+                self._in_str = True
+                if stack:
+                    for sh in stack:
+                        sh.feed('"')
+                else:
+                    self._stmt_sh.feed('"')
+                i += 1
+            elif ch == "{":
                 self._rec_depth += 1
-                self._rec_sh.feed("{")
+                if self._rec_depth <= _REC_MAX_DEPTH:
+                    stack.append(_SpanHash())
+                for sh in stack:
+                    sh.feed("{")
                 i += 1
             elif ch == "}" and self._rec_depth:
-                self._rec_sh.feed("}")
+                for sh in stack:
+                    sh.feed("}")
+                d = self._rec_depth
                 self._rec_depth -= 1
-                if self._rec_depth == 0:
-                    _, _, rlen, rdig = self._rec_sh.finish()
+                if d <= _REC_MAX_DEPTH and stack:
+                    _, _, rlen, rdig = stack.pop().finish()
                     if rlen:
-                        self._records.append((self._tok_n, rlen, rdig))
+                        self._records.append((self._tok_n, d, rlen, rdig))
                 i += 1
             elif ch == ";" and self._rec_depth == 0:
                 self._stmt_sh.feed(";")
@@ -318,11 +355,12 @@ class ThinkWatch:
                 i += 1
             else:
                 j = i + 1
-                while j < n and seg[j] not in "{};":
+                while j < n and seg[j] not in '{};"':
                     j += 1
                 chunk = seg[i:j]
-                if self._rec_depth:
-                    self._rec_sh.feed(chunk)
+                if stack:
+                    for sh in stack:
+                        sh.feed(chunk)
                 else:
                     self._stmt_sh.feed(chunk)
                 i = j
@@ -373,16 +411,25 @@ class ThinkWatch:
             self._long_stagnant = tot > 0 and rep * 100 >= tot * _SPAN_REPEAT_PCT
             return self._long_stagnant
 
-        # 4. Single-line structured records ({...} objects) and ;-delimited statements (e.g., compact JSON, SQL)
-        for units in (self._records, self._stmts):
-            if units:
-                r_units = [(dig, ch) for pos, ch, dig in units if pos > cutoff]
+        # 4. Single-line structured records (nested/flat {...} objects) and ;-delimited statements (e.g., JSON, SQL)
+        if self._records:
+            depths = sorted({d for pos, d, _ch, _dig in self._records if pos > cutoff})
+            for d in depths:
+                r_units = [(dig, ch) for pos, rd, ch, dig in self._records if rd == d and pos > cutoff]
                 if len(r_units) >= _FLAT_RECORD_MIN_COUNT:
-                    p_units = [(dig, ch) for pos, ch, dig in units if pos <= cutoff]
+                    p_units = [(dig, ch) for pos, rd, ch, dig in self._records if rd == d and pos <= cutoff]
                     rep, tot = _repeated_unit_share(p_units, r_units)
                     if tot >= self._window // 2:
                         self._long_stagnant = rep * 100 >= tot * _SPAN_REPEAT_PCT
                         return self._long_stagnant
+        if self._stmts:
+            r_units = [(dig, ch) for pos, ch, dig in self._stmts if pos > cutoff]
+            if len(r_units) >= _FLAT_RECORD_MIN_COUNT:
+                p_units = [(dig, ch) for pos, ch, dig in self._stmts if pos <= cutoff]
+                rep, tot = _repeated_unit_share(p_units, r_units)
+                if tot >= self._window // 2:
+                    self._long_stagnant = rep * 100 >= tot * _SPAN_REPEAT_PCT
+                    return self._long_stagnant
 
         # 5. Single-line / long-paragraph fallback: check 20-gram repetition on the bounded token ring
         arr = tuple(self._ids)
@@ -456,7 +503,9 @@ class ThinkWatch:
         self._line_sh.reset()
         self._lines.clear()
         self._rec_depth = 0
-        self._rec_sh.reset()
+        self._rec_stack.clear()
+        self._in_str = False
+        self._str_esc = False
         self._records.clear()
         self._stmt_sh.reset()
         self._stmts.clear()

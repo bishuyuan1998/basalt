@@ -457,6 +457,19 @@ class ThinkingBudget(unittest.TestCase):
         self.assertIsNone(replay(" ".join(sql_tmpl % i for i in range(60))))
         self.assertIsNotNone(replay(" ".join(sql_tmpl % 0 for _ in range(60))))
 
+        # 3. Nested JSON wrapper `{"accounts": [...]}` and quoted brace `comment="{"` plus repeat controls
+        def make_accounts(same_id=False, comment="sync"):
+            return [dict(account_id=0 if same_id else i, state="processed", updated_at="2026-12-01T00:00:00Z",
+                         payment_status="settled", source="invoices", amount=55.20,
+                         billing_country="US", email_verified=True, tenant_id=42,
+                         deleted_at=None, comment=comment) for i in range(100)]
+        self.assertIsNone(replay(json.dumps({"accounts": make_accounts(False, "sync")})))
+        self.assertIsNotNone(replay(json.dumps({"accounts": make_accounts(True, "sync")})))
+        self.assertIsNone(replay(json.dumps(make_accounts(False, "{"))))
+        self.assertIsNotNone(replay(json.dumps(make_accounts(True, "{"))))
+        self.assertIsNone(replay(json.dumps({"accounts": make_accounts(False, '{"k":"}"}')})))
+        self.assertIsNotNone(replay(json.dumps({"accounts": make_accounts(True, '{"k":"}"}')})))
+
     def test_the_watch_starts_anew_behind_the_thinking(self):
         from serve.service_think import ThinkWatch
         w = ThinkWatch()
