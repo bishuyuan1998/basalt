@@ -384,7 +384,7 @@ class GlimmerParser:
         elif not self.block_called:
             body = _unmark(self.buf[:i])
             if body.strip():
-                out.append(Event("content", body))
+                out.append(self._emit_text("content", body))
             else:
                 self._bare_call(out)
         self.buf, self.state = self.buf[i + n:], "header"
@@ -423,7 +423,9 @@ class GlimmerParser:
         self._prev_word = False
         if recipient == "self" or recipient == "commentary" and self.json_answer:
             self.state = "reasoning"
-        elif recipient in ("user", "commentary", "") or not self.tools:
+        elif (recipient in ("user", "commentary", "")
+              or (recipient == "final" and "final" not in self.tools)
+              or not self.tools):
             self.state = "content"
         else:
             self.state = "call"
@@ -476,7 +478,7 @@ class GlimmerParser:
         calls = parse_calls(body, self.tools)
         if calls is None:                   # a message to a tool with no call in it: bare call or text
             if body.strip():
-                out.append(Event("content", body))
+                out.append(self._emit_text("content", body))
             else:
                 self._bare_call(out)
             return
@@ -618,6 +620,13 @@ class GlimmerParser:
             if not more:
                 return out
 
+    @staticmethod
+    def _is_plain_call_text(buf: str) -> bool:
+        """True when a call-state buffer holds ordinary text rather than an open or partial `<atem:` tag."""
+        s = _unmark(buf).lstrip()
+        return (bool(s) and not CALLS.startswith(s) and not _INVOKE_START.startswith(s)
+                and CALLS not in s and _INVOKE_START not in s)
+
     def finish(self, capped: bool = False) -> list[Event]:
         """An uncapped empty tool message can be a bare call. An incomplete invoke stays cut off,
         with its streamed arguments left open."""
@@ -630,6 +639,10 @@ class GlimmerParser:
                 body = self.buf.replace(M_MESSAGE, MESSAGE)
                 if parse_calls(body, self.tools):
                     self._emit_calls(out, body)
+                elif not capped and not self.block_called and self._is_plain_call_text(body):
+                    out.append(self._emit_text("content", _unmark(body)))
+            elif not capped and not self.block_called and self._is_plain_call_text(self.buf):
+                out.append(self._emit_text("content", _unmark(self.buf)))
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(self._emit_text(self.state, _unmark(self.buf)))

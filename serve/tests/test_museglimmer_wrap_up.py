@@ -349,6 +349,95 @@ class ThinkingWrapUp(unittest.TestCase):
         self.assertEqual(done2["finish"], "stop")
         self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events2))
 
+    def test_final_channel_routes_to_final_answer_unless_declared_as_tool(self):
+        from serve.api.response_events import Assembler
+
+        # Responses clients (e.g. Codex) instruct models to answer on the `final` channel.
+        reply = (" to=self" + MESSAGE + "plan" + EOM
+                 + START + "assistant to=commentary" + MESSAGE + '::browser-complete{title="Checked"}' + EOM
+                 + START + "assistant to=final" + MESSAGE + "All checks passed." + EOT)
+        prompts, events, done = self._run([reply], tools=WEATHER, reasoning_budget=0, max_new=300)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(done["finish"], "stop")
+        asm = Assembler({}, "muse-glimmer-1.5-30b", 10, {}, False)
+        for ev in events:
+            asm.feed(ev)
+        asm.close()
+        msgs = [it for it in asm.snapshot()["output"] if it["type"] == "message"]
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual((msgs[0]["phase"], msgs[0]["content"][0]["text"]),
+                         ("commentary", '::browser-complete{title="Checked"}'))
+        self.assertEqual((msgs[1]["phase"], msgs[1]["content"][0]["text"]),
+                         ("final_answer", "All checks passed."))
+
+        # If a tool is literally named `final`, keep tool-call parsing intact.
+        final_tool = [{"name": "final", "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}]
+        call_reply = (" to=final" + MESSAGE
+                      + '<atem:function_calls>\n<atem:invoke name="final">\n'
+                      + '<atem:parameter name="ok">true</atem:parameter>\n'
+                      + '</atem:invoke>\n</atem:function_calls>' + EOT)
+        _, events2, done2 = self._run([call_reply], tools=final_tool, reasoning_budget=0, max_new=300)
+        self.assertEqual(done2["finish"], "stop")
+        self.assertIn(("call", "final", {"ok": True}), merged(events2))
+
+    def test_plain_text_to_unknown_or_tool_recipient_survives_stop_token_finish(self):
+        from serve.models.museglimmer import GlimmerParser
+        from serve.tests.test_museglimmer_dialect import written
+
+        # Service breaks on stop_ids (EOT) and calls parser.finish(capped=False) without feeding EOT.
+        reply = " to=self" + MESSAGE + "plan" + EOM + START + "assistant to=unknown_chan" + MESSAGE + "Fallback text." + EOT
+        _, events, done = self._run([reply], tools=WEATHER, reasoning_budget=0, max_new=300)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(self._text(events, "content"), "Fallback text.")
+
+        # Direct parser check for both stream_tools modes: plain text flushes on uncapped finish,
+        # while capped finish or partial `<atem:` markup stays suppressed.
+        for stream_tools in (True, False):
+            with self.subTest(stream_tools=stream_tools):
+                p = GlimmerParser(True, WEATHER, stream_tools=stream_tools)
+                evs = p.feed(written(" to=unknown_chan" + MESSAGE + "Fallback text.")) + p.finish(capped=False)
+                self.assertEqual([(e.kind, e.phase, e.text) for e in evs], [("content", "final_answer", "Fallback text.")])
+
+                p_cap = GlimmerParser(True, WEATHER, stream_tools=stream_tools)
+                self.assertEqual(p_cap.feed(written(" to=unknown_chan" + MESSAGE + "Fallback text.")) + p_cap.finish(capped=True), [])
+
+                p_cut = GlimmerParser(True, WEATHER, stream_tools=stream_tools)
+                self.assertEqual(p_cut.feed(written(" to=get_weather" + MESSAGE + "<atem:func")) + p_cut.finish(capped=False), [])
+
+    def test_commentary_followed_by_tool_recipient_plain_text_splits_phases(self):
+        from serve.api.response_events import Assembler
+        from serve.models.museglimmer import GlimmerParser
+        from serve.tests.test_museglimmer_dialect import written
+
+        text = (" to=commentary" + MESSAGE + "Checking." + EOM + START
+                + "assistant to=get_weather" + MESSAGE + "Plain text." + EOM + EOT)
+        # Through ThinkingWrapUp + Assembler (streaming path via _end_message)
+        prompts, events, done = self._run([text], tools=WEATHER, reasoning_budget=0, max_new=300)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(done["finish"], "stop")
+        asm = Assembler({}, "muse-glimmer-1.5-30b", 10, {}, False)
+        for ev in events:
+            asm.feed(ev)
+        asm.close()
+        msgs = [it for it in asm.snapshot()["output"] if it["type"] == "message"]
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual((msgs[0]["phase"], msgs[0]["content"][0]["text"]), ("commentary", "Checking."))
+        self.assertEqual((msgs[1]["phase"], msgs[1]["content"][0]["text"]), ("final_answer", "Plain text."))
+
+        # Non-streaming path via _emit_calls as well as streaming via _end_message
+        for stream_tools in (True, False):
+            with self.subTest(stream_tools=stream_tools):
+                p = GlimmerParser(True, WEATHER, stream_tools=stream_tools)
+                evs = p.feed(written(text)) + p.finish()
+                asm2 = Assembler({}, "muse-glimmer-1.5-30b", 10, {}, False)
+                for ev in evs:
+                    asm2.feed(ev)
+                asm2.close()
+                msgs2 = [it for it in asm2.snapshot()["output"] if it["type"] == "message"]
+                self.assertEqual(len(msgs2), 2)
+                self.assertEqual((msgs2[0]["phase"], msgs2[0]["content"][0]["text"]), ("commentary", "Checking."))
+                self.assertEqual((msgs2[1]["phase"], msgs2[1]["content"][0]["text"]), ("final_answer", "Plain text."))
+
 
 if __name__ == "__main__":
     unittest.main()
