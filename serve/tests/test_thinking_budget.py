@@ -477,6 +477,23 @@ class ThinkingBudget(unittest.TestCase):
         sql_brace = sql_tmpl.replace("state = 'processed'", "state = '{'")
         self.assertIsNone(replay(" ".join(sql_brace % i for i in range(100))))
         self.assertIsNotNone(replay(" ".join(sql_brace % 0 for _ in range(100))))
+        # 5. Constant JSON payload inside advancing SQL INSERT statements + constant-ID repeat control
+        sql_json = (
+            'INSERT INTO events (id, kind, payload) VALUES '
+            "(%d, 'signup', '{\"plan\": \"basic\", \"source\": \"web\", \"region\": \"eu-west-1\", \"trial\": true}');"
+        )
+        self.assertIsNone(replay(" ".join(sql_json % i for i in range(1, 101))))
+        self.assertIsNotNone(replay(" ".join(sql_json % 1 for _ in range(100))))
+        # 6. Plain prose numbered sentences (all on one line and one per line) + identical repeat controls
+        prose_row = (
+            "Receipt %d shows that the tenant paid the landlord 1,500 dollars for the month in question, "
+            "after the due date set in the lease, without any note about the late fee or the interest, "
+            "so the amount still has to be checked against the bank statement. "
+        )
+        self.assertIsNone(replay("".join(prose_row % i for i in range(1, 101))))
+        self.assertIsNone(replay("".join(prose_row.replace(". ", ".\n") % i for i in range(1, 101))))
+        self.assertIsNotNone(replay("".join(prose_row % 1 for _ in range(100))))
+        self.assertIsNotNone(replay("".join(prose_row.replace(". ", ".\n") % 1 for _ in range(100))))
 
     def test_the_watch_starts_anew_behind_the_thinking(self):
         from serve.service_think import ThinkWatch

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 import hashlib
+import re
 
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
@@ -21,6 +22,7 @@ _REC_MAX_DEPTH = 8          # bound active nested {...} hash stack per single-li
 _DIGEST_BYTES = 12          # 96-bit blake2b digest per unit: O(1) memory with no length truncation blindspot
 _WS_BUF_MAX = 64            # bound pending internal whitespace between non-whitespace runs on a single span
 _LONG_CHECK_STRIDE = 32     # amortize lazy longer-span confirmation while 5-grams stay saturated
+_STMT_SPLIT = re.compile(r"(?:;|(?<=[.?!])[ \t]+)")
 
 
 def at_text_boundary(parser, detok) -> bool:
@@ -215,7 +217,8 @@ class ThinkWatch:
         self._str_esc = False
         self._records: deque[tuple[int, int, int, bytes]] = deque(maxlen=self._span)      # (tok_n, depth, len, dig)
         self._stmt_sh = _SpanHash()
-        self._stmts: deque[tuple[int, int, bytes]] = deque(maxlen=self._span)             # (tok_n, len, dig) for ;
+        self._stmt_end = False                                                             # last char was . ? or !
+        self._stmts: deque[tuple[int, int, bytes]] = deque(maxlen=self._span)             # (tok_n, len, dig) for ; / sentences / lines
         self._long_checked_at = -_LONG_CHECK_STRIDE
         self._long_stagnant = False
 
@@ -275,35 +278,52 @@ class ThinkWatch:
         for seg in parts[:-1]:
             if seg:
                 self._line_sh.feed(seg)
+                self._feed_flat_units(seg)
             ind, is_closer, ch_len, dig = self._line_sh.finish()
             self._lines.append((self._tok_n, ind, is_closer, ch_len, dig))
-        if self._rec_depth or self._in_str:
-            self._rec_depth = 0
-            self._rec_stack.clear()
-            self._in_str = False
-            self._str_esc = False
-        if self._stmt_sh.started:
-            self._stmt_sh.reset()
+            if self._stmt_sh.started:
+                _, _, slen, sdig = self._stmt_sh.finish()
+                if slen > 1:
+                    self._stmts.append((self._tok_n, slen, sdig))
+            self._stmt_end = False
+            if self._rec_depth or self._in_str:
+                self._rec_depth = 0
+                self._rec_stack.clear()
+                self._in_str = False
+                self._str_esc = False
         if parts[-1]:
             self._line_sh.feed(parts[-1])
             self._feed_flat_units(parts[-1])
         while self._lines and self._tok_n - self._lines[0][0] > self._span:
             self._lines.popleft()
+        while self._stmts and self._tok_n - self._stmts[0][0] > self._span:
+            self._stmts.popleft()
 
     def _feed_flat_units(self, seg: str) -> None:
-        """Track single-line ;-statements and {...} records (with double-quoted strings inside records)."""
-        if ";" not in seg:
-            self._stmt_sh.feed(seg)
-        else:
-            parts = seg.split(";")
-            for part in parts[:-1]:
-                self._stmt_sh.feed(part)
-                self._stmt_sh.feed(";")
+        """Track single-line ;-statements, sentences, and {...} records (with double-quoted strings inside records)."""
+        seg_s = seg
+        if self._stmt_end:
+            self._stmt_end = False
+            if seg_s[0].isspace():
                 _, _, slen, sdig = self._stmt_sh.finish()
                 if slen > 1:
                     self._stmts.append((self._tok_n, slen, sdig))
-            if parts[-1]:
-                self._stmt_sh.feed(parts[-1])
+                seg_s = seg_s.lstrip()
+        if seg_s:
+            if ";" not in seg_s and "." not in seg_s and "?" not in seg_s and "!" not in seg_s:
+                self._stmt_sh.feed(seg_s)
+            else:
+                parts = _STMT_SPLIT.split(seg_s)
+                for part in parts[:-1]:
+                    if part:
+                        self._stmt_sh.feed(part)
+                    _, _, slen, sdig = self._stmt_sh.finish()
+                    if slen > 1:
+                        self._stmts.append((self._tok_n, slen, sdig))
+                last_part = parts[-1]
+                if last_part:
+                    self._stmt_sh.feed(last_part)
+                    self._stmt_end = last_part[-1] in ".?!"
         if self._rec_depth or "{" in seg:
             i, n, stack = 0, len(seg), self._rec_stack
             while i < n:
@@ -404,7 +424,8 @@ class ThinkWatch:
             self._long_stagnant = tot > 0 and rep * 100 >= tot * _SPAN_REPEAT_PCT
             return self._long_stagnant
 
-        # 4. Single-line structured records (nested/flat {...} objects) and ;-delimited statements (e.g., JSON, SQL)
+        # 4. Single-line structured records (nested/flat {...} objects) and ;-delimited / sentence / line units
+        records_stagnant = None
         if self._records:
             depths = sorted({d for pos, d, _ch, _dig in self._records if pos > cutoff})
             for d in depths:
@@ -413,8 +434,11 @@ class ThinkWatch:
                     p_units = [(dig, ch) for pos, rd, ch, dig in self._records if rd == d and pos <= cutoff]
                     rep, tot = _repeated_unit_share(p_units, r_units)
                     if tot >= self._window // 2:
-                        self._long_stagnant = rep * 100 >= tot * _SPAN_REPEAT_PCT
-                        return self._long_stagnant
+                        records_stagnant = rep * 100 >= tot * _SPAN_REPEAT_PCT
+                        break
+        if records_stagnant is False:
+            self._long_stagnant = False
+            return False
         if self._stmts:
             r_units = [(dig, ch) for pos, ch, dig in self._stmts if pos > cutoff]
             if len(r_units) >= _FLAT_RECORD_MIN_COUNT:
@@ -423,6 +447,9 @@ class ThinkWatch:
                 if tot >= self._window // 2:
                     self._long_stagnant = rep * 100 >= tot * _SPAN_REPEAT_PCT
                     return self._long_stagnant
+        if records_stagnant:
+            self._long_stagnant = True
+            return True
 
         # 5. Single-line / long-paragraph fallback: check 20-gram repetition on the bounded token ring
         arr = tuple(self._ids)
