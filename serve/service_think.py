@@ -183,19 +183,22 @@ def _split_indented_blocks(
     return out
 
 
-LOOP_PERIOD = 64    # the longest passage, in tokens, whose back-to-back repeats count as a loop
+LOOP_PERIOD = 512   # the longest passage, in tokens, whose back-to-back repeats count as a loop
 LOOP_TIMES = 8      # a passage has to stand there this often as well: a long one needs more tokens than `thinking-loop-tokens`
 
 
 class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, exact short repeats back to back,
+    """Reads a reply's thinking for a loop: one token repeated, exact passage repeats back to back,
     stagnant n-grams without longer-span progress, or code blocks piling up."""
 
     def __init__(self, limit: int = 256):
         self.limit = limit
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
-        self.last: list = []                    # the thinking's last LOOP_PERIOD tokens
-        self.same = [0] * (LOOP_PERIOD + 1)     # [p]: how many tokens in a row equal the one p places before them
+        self._pos = 0                           # reasoning tokens seen since the last reset
+        self._ring: list = [None] * LOOP_PERIOD
+        self._by_id: dict[object, deque[int]] = {}
+        self._same: dict[int, int] = {}         # p -> consecutive matches for offsets ending in the latest token
+        self._max_same = 0
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
         self._window = max(_NGRAM_MIN_WINDOW, limit * 3) if limit else 0
         self._history = self._window * 4
@@ -228,20 +231,47 @@ class ThinkWatch:
             return
         if not reasoning:
             if self.run_n:
-                self.run_n = 0
-                self.last, self.same = [], [0] * (LOOP_PERIOD + 1)
+                self.run_id, self.run_n = None, 0
+                self._pos = 0
+                self._by_id.clear()
+                self._same.clear()
+                self._max_same = 0
             if self._tok_n or self._line_sh.started or self._rec_depth or self._stmt_sh.started:
                 self._reset_ngram()
             return
         tid = int(t)
         self.run_n = self.run_n + 1 if tid == self.run_id else 1
         self.run_id = tid
-        last, same = self.last, self.same
-        for p, before in enumerate(reversed(last), 1):
-            same[p] = same[p] + 1 if before == tid else 0
-        last.append(tid)
-        if len(last) > LOOP_PERIOD:
-            del last[0]
+        pos = self._pos
+        prev_same = self._same
+        nxt: dict[int, int] = {}
+        max_same = 0
+        hits = self._by_id.get(tid)
+        if hits:
+            # `hits` is in ascending position order, so `p = pos - prev` is inserted in descending period order.
+            for prev in hits:
+                p = pos - prev
+                if p >= 2:
+                    c = prev_same.get(p, 0) + 1
+                    nxt[p] = c
+                    if c > max_same:
+                        max_same = c
+        self._same = nxt
+        self._max_same = max_same
+        slot = pos % LOOP_PERIOD
+        if pos >= LOOP_PERIOD:
+            old = self._ring[slot]
+            dq = self._by_id[old]
+            dq.popleft()
+            if not dq:
+                del self._by_id[old]
+        self._ring[slot] = tid
+        dq = self._by_id.get(tid)
+        if dq is None:
+            self._by_id[tid] = deque((pos,))
+        else:
+            dq.append(pos)
+        self._pos = pos + 1
         self._tok_n += 1
         self._since_nl += 1
         self._ids.append(tid)
@@ -470,21 +500,27 @@ class ThinkWatch:
         self._long_stagnant = rep * 100 >= tot * _LONG_NGRAM_PCT
         return self._long_stagnant
 
+    def _exact_looping(self, lim: int) -> str:
+        if not lim:
+            return ""
+        if self.run_n >= lim:
+            return f"repeated one token {self.run_n} times"
+        if self._max_same >= lim // 2:          # no period is near its bar otherwise
+            for p, c in reversed(self._same.items()):
+                n = c + p                       # the first passage counts too
+                if n >= max(lim, LOOP_TIMES * p):
+                    return f"repeated a passage of {p} tokens {n // p} times"
+        return ""
+
     def looping(self, limit: int | None = None) -> str:
         """Why the thinking counts as a loop ("" when it does not, or with `limit` 0): one token `limit` times in a row,
         a passage of up to LOOP_PERIOD tokens word for word and back to back over `limit` tokens and LOOP_TIMES times,
         or repeated 5-grams over the trailing window confirmed by a longer-span progress check."""
         lim = self.limit if limit is None else limit
-        if not lim:
-            return ""
-        if self.run_n >= lim:
-            return f"repeated one token {self.run_n} times"
-        if max(self.same) >= lim // 2:        # no period is near its bar otherwise
-            for p in range(2, LOOP_PERIOD + 1):
-                n = self.same[p] + p            # the first passage counts too
-                if self.same[p] and n >= max(lim, LOOP_TIMES * p):
-                    return f"repeated a passage of {p} tokens {n // p} times"
-        if (self._window and len(self._rep_win) == self._window
+        exact = self._exact_looping(lim)
+        if exact:
+            return exact
+        if (lim and self._window and len(self._rep_win) == self._window
                 and self._rep_hits >= self._threshold and self._no_long_span_progress()):
             return f"repeated {_NGRAM_N}-grams ({self._rep_hits}/{self._window} tokens)"
         return ""
@@ -528,6 +564,7 @@ class ThinkWatch:
         self._str_esc = False
         self._records.clear()
         self._stmt_sh.reset()
+        self._stmt_end = False
         self._stmts.clear()
         self._long_checked_at = -_LONG_CHECK_STRIDE
         self._long_stagnant = False
