@@ -21,6 +21,7 @@ class Event:
     kind: str                     # "reasoning" | "content" | "tool_call"
     text: str = ""
     call: ToolCall | None = None
+    phase: str | None = None      # "commentary" | "final_answer" | None
 
 
 THINK_END = "</think>"

@@ -240,10 +240,15 @@ class Assembler:
         elif kind == "content":
             if not ev.text:
                 return out
-            if self.item is None or self.item["type"] != "message":
+            ev_phase = getattr(ev, "phase", None)
+            if (self.item is None or self.item["type"] != "message"
+                    or (ev_phase is not None and self.item.get("phase") != ev_phase)):
                 out += self.close()
-                out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
-                                   "role": "assistant", "content": []})
+                msg_item = {"id": new_id("msg"), "type": "message", "status": "in_progress",
+                            "role": "assistant", "content": []}
+                if ev_phase is not None:
+                    msg_item["phase"] = ev_phase
+                out += self._open(msg_item)
             self._chunks.append(ev.text)
             if self.lps:
                 self.item["content"][0]["logprobs"] += self.lps

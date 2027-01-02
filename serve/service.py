@@ -135,9 +135,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         fallback = []                                  # original text and logprobs until the retry answers
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
+        stop_phase: str | None = None
 
         def cut(evs):
             """The events with the answer text cut at a stop string, and the answer's own call markup held back."""
+            nonlocal stop_phase
             if fallback and any(ev.kind in ("tool_start", "tool_call") or (ev.kind == "content" and ev.text)
                                 for ev in evs):
                 fallback.clear()
@@ -148,13 +150,17 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                 if stops.hit is not None:
                     break                               # nothing after the stop string
                 if ev.kind == "content":
+                    phase = getattr(ev, "phase", None)
+                    if phase != stop_phase and stops.held:
+                        out.append(Event("content", stops.flush(), phase=stop_phase))
+                    stop_phase = phase
                     text = stops.push(ev.text or "")
                     if text:
-                        out.append(Event("content", text))
+                        out.append(Event("content", text, phase=phase))
                     continue
                 held = stops.flush()                    # a stop string does not span a tool call or thinking
                 if held:
-                    out.append(Event("content", held))
+                    out.append(Event("content", held, phase=stop_phase))
                 out.append(ev)
             return hold.push(out)
         has_grammar = isinstance((sampling or {}).get(GRAMMAR_KEY), dict)
@@ -248,6 +254,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
                     soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
+                    commentary_resumed = False          # commentary-only EOT was already continued once
                     thinking_closed, reopen_closes = False, 0
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
@@ -318,6 +325,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
                         ended_thinking = False          # the turn ended inside the thinking
+                        commentary_cont = False         # the turn ended after commentary without a user answer
                         opens = False                   # the thinking is over: write the forced call's opening
                         forced_answer_lead = None       # overrides answer_lead_for(tools) when reopened thinking is closed
                         has_more = getattr(self.engine, "has_buffered_token", None)
@@ -342,8 +350,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if lp_channels is None and _ev.kind in ("content", "reasoning"):
                                     if pending_ev is None:
                                         pending_ev = _ev
-                                    elif pending_ev.kind == _ev.kind:
-                                        pending_ev = Event(_ev.kind, pending_ev.text + _ev.text)
+                                    elif pending_ev.kind == _ev.kind and pending_ev.phase == _ev.phase:
+                                        pending_ev = Event(_ev.kind, pending_ev.text + _ev.text, phase=pending_ev.phase)
                                     else:
                                         out_evs.append(pending_ev)
                                         pending_ev = _ev
@@ -433,6 +441,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         n -= 1              # the end token is not part of the reply
                                         quoted, marker = True, self.tok.decode([t])
                                         quoted_n += 1
+                                        break
+                                    if (not commentary_resumed and not force and not detok.pending()
+                                            and self.dialect.closes_message_for_call
+                                            and getattr(parser, "ended_in_commentary_only", lambda: False)()):
+                                        n -= 1          # premature EOT after commentary is not part of the reply
+                                        commentary_resumed = True
+                                        commentary_cont = True
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -666,7 +681,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         unclosed = (hold.armed and not hold.calls and parser.state == "call"
                                     and finish == "stop" and stops is None and not pass_hit_cap and markup_retried is None)
                         if ((buffered or unclosed or (hold.armed and parser.state == "content")) and not cancel.is_set()
-                                and not (wrap or opens or ended_thinking or resumed or quoted)
+                                and not (wrap or opens or ended_thinking or resumed or quoted or commentary_cont)
                                 and (stops is None or stops.hit is None)):
                             deferred_evs = cut(parser.finish())
                             parser_done = True
@@ -729,6 +744,33 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     parser_done, finish = False, "length"
                                     continue
                             break
+                        if commentary_cont and not cancel.is_set():
+                            extra = self.tok.encode(parser.commentary_continuation(), parse_special=True)
+                            if room_left - len(extra) < 8:
+                                finish = "stop"
+                                break
+                            print("[server] turn ended after commentary only: continuing into user answer once", flush=True)
+                            for t in extra:
+                                n += 1
+                                raw_ids.append(t)
+                                state0 = parser.state
+                                evs = cut(parser.feed(detok.push(t)))
+                                if lp_channels is not None:
+                                    for item in lp_channels.token(None, state0, parser.state, evs, held_chars=len(hold.text)):
+                                        yield "logprobs", item
+                                self._note(n, evs, st, rate)
+                                for ev in evs:
+                                    yield "event", ev
+                            base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
+                            prompt = prompt + seg + extra
+                            reply_at = base_len if reply_at is None else reply_at
+                            sampling = {**(sampling or {}), REPLY_KEY: reply_at}
+                            if has_grammar:
+                                gprompt0 = gprompt0 if gprompt0 is not None else base_len
+                                if 0 < gprompt0 < len(prompt):
+                                    sampling = {**(sampling or {}), GPROMPT_KEY: gprompt0}
+                            finish = "length"
+                            continue
                         if not (wrap or opens or ended_thinking or resumed or quoted) or cancel.is_set():
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
@@ -838,7 +880,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         if fallback and finish in ("stop", "length"):
             yield from fallback
         if stops is not None and stops.hit is None and stops.held:
-            yield "event", Event("content", stops.flush())     # the held tail was not a stop string
+            yield "event", Event("content", stops.flush(), phase=stop_phase)     # the held tail was not a stop string
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}

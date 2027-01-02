@@ -277,6 +277,78 @@ class ThinkingWrapUp(unittest.TestCase):
                 self.assertEqual(done["finish"], "stop")
                 self.assertEqual(len(prompts), 1)
 
+    def test_commentary_and_user_split_into_distinct_responses_phases(self):
+        from serve.api.response_events import Assembler
+        from serve.tool_calls import Event
+
+        reply = (" to=self" + MESSAGE + "plan" + EOM
+                 + START + "assistant to=commentary" + MESSAGE + '::browser-complete{title="Checked"}' + EOM
+                 + START + "assistant to=user" + MESSAGE + "All checks passed." + EOT)
+        prompts, events, done = self._run([reply], tools=WEATHER, reasoning_budget=0, max_new=300)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(done["finish"], "stop")
+
+        asm = Assembler({}, "muse-glimmer-1.5-30b", 10, {}, False)
+        for ev in events:
+            asm.feed(ev)
+        asm.close()
+        msgs = [it for it in asm.snapshot()["output"] if it["type"] == "message"]
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual((msgs[0]["phase"], msgs[0]["content"][0]["text"]),
+                         ("commentary", '::browser-complete{title="Checked"}'))
+        self.assertEqual((msgs[1]["phase"], msgs[1]["content"][0]["text"]),
+                         ("final_answer", "All checks passed."))
+
+        # Non-Glimmer models emit Event.phase=None and must not gain a "phase" key.
+        plain = Assembler({}, "qwen4", 10, {}, False)
+        plain.feed(Event("content", "hello"))
+        plain.close()
+        self.assertNotIn("phase", plain.snapshot()["output"][0])
+
+    def test_premature_eot_after_commentary_continues_once_into_user_answer(self):
+        from serve.api.response_events import Assembler
+
+        cases = (
+            ("unclosed commentary", ' to=commentary' + MESSAGE + '::browser-complete{title="Done"}' + EOT),
+            ("closed commentary + EOT", ' to=commentary' + MESSAGE + '::browser-complete{title="Done"}' + EOM + EOT),
+            ("short buffered commentary", " to=commentary" + MESSAGE + "Ok." + EOT),
+        )
+        for label, first in cases:
+            with self.subTest(case=label):
+                prompts, events, done = self._run(
+                    [first, "Final summary." + EOT], tools=WEATHER, reasoning_budget=0, max_new=300)
+                self.assertEqual(len(prompts), 2)
+                self.assertTrue(prompts[1].endswith(" to=user" + MESSAGE))
+                self.assertEqual(done["finish"], "stop")
+                asm = Assembler({}, "muse-glimmer-1.5-30b", 10, {}, False)
+                for ev in events:
+                    asm.feed(ev)
+                asm.close()
+                msgs = [it for it in asm.snapshot()["output"] if it["type"] == "message"]
+                self.assertEqual(len(msgs), 2)
+                self.assertEqual(msgs[0]["phase"], "commentary")
+                self.assertEqual((msgs[1]["phase"], msgs[1]["content"][0]["text"]),
+                                 ("final_answer", "Final summary."))
+
+    def test_commentary_continuation_is_bounded_and_skipped_after_tool_call(self):
+        # 1. If the model still ends in commentary on the second pass, do not loop forever.
+        loop_reply = " to=commentary" + MESSAGE + "Still working" + EOT
+        prompts, _, done = self._run([loop_reply, EOM + START + "assistant" + loop_reply],
+                                     tools=WEATHER, reasoning_budget=0, max_new=300)
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(done["finish"], "stop")
+
+        # 2. Commentary followed by a tool call is a normal tool-calling turn, never continued.
+        call_reply = (" to=commentary" + MESSAGE + "Checking weather." + EOM
+                      + START + "assistant to=get_weather" + MESSAGE
+                      + '<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+                      + '<atem:parameter name="city">Paris</atem:parameter>\n'
+                      + '</atem:invoke>\n</atem:function_calls>' + EOT)
+        prompts2, events2, done2 = self._run([call_reply], tools=WEATHER, reasoning_budget=0, max_new=300)
+        self.assertEqual(len(prompts2), 1)
+        self.assertEqual(done2["finish"], "stop")
+        self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events2))
+
 
 if __name__ == "__main__":
     unittest.main()

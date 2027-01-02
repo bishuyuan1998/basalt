@@ -263,6 +263,8 @@ class GlimmerParser:
         self.parallel_tools = True
         self._calls_emitted = 0
         self._explicit_to = False
+        self._saw_commentary = False
+        self._saw_user_content = False
         self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
         self._prev_word = False
         self.header_prefix = ""   # the initial prompt already ends in <|start|>assistant
@@ -293,6 +295,32 @@ class GlimmerParser:
 
     def _can_emit_call(self) -> bool:
         return self.parallel_tools or self._calls_emitted == 0
+
+    def _content_phase(self) -> str:
+        return "commentary" if self.recipient == "commentary" else "final_answer"
+
+    def _emit_text(self, kind: str, text: str) -> Event:
+        phase = self._content_phase() if kind == "content" else None
+        if phase == "commentary" and text.strip():
+            self._saw_commentary = True
+        elif phase == "final_answer" and text.strip():
+            self._saw_user_content = True
+        return Event(kind, text, phase=phase)
+
+    def ended_in_commentary_only(self) -> bool:
+        """True when the turn ended after a commentary message without any user answer or tool call."""
+        return (
+            self._calls_emitted == 0
+            and not self._saw_user_content
+            and (
+                (self.state == "content" and self.recipient == "commentary")
+                or (self.state == "header" and self._saw_commentary and self.recipient == "commentary")
+            )
+        )
+
+    def commentary_continuation(self) -> str:
+        prefix = (EOM + START + ROLE) if self.state == "content" else self.message_prefix()
+        return prefix + " to=user" + MESSAGE
 
     def unmatched_empty_call(self) -> bool:
         """True when sitting in an empty tool message rejected by a named forced choice."""
@@ -429,7 +457,7 @@ class GlimmerParser:
             # Headerless text following a message end continues the same text channel.
             self._after_eom = kind if self.buf.startswith(M_EOM, i) else None
             if i:
-                out.append(Event(kind, _unmark(self.buf[:i])))
+                out.append(self._emit_text(kind, _unmark(self.buf[:i])))
             self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
             self.header_prefix = START + ROLE
             return True
@@ -439,7 +467,7 @@ class GlimmerParser:
             keep = len(self.buf) - _tool_prefix(self.buf, len(self.buf) - keep, len(self.buf))
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
-            out.append(Event(kind, _unmark(chunk)))
+            out.append(self._emit_text(kind, _unmark(chunk)))
             self._prev_word = _is_word(chunk[-1])
             self.buf = self.buf[len(self.buf) - keep:]
         return False
@@ -604,13 +632,13 @@ class GlimmerParser:
                     self._emit_calls(out, body)
         elif self.state in ("reasoning", "content"):
             if self.buf:
-                out.append(Event(self.state, _unmark(self.buf)))
+                out.append(self._emit_text(self.state, _unmark(self.buf)))
         elif self.buf.strip() and M_MESSAGE not in self.buf:
             text = self.buf
             if text.startswith(M_START):
                 text = text[1:]
             if text.strip() and not text.strip().startswith(("to=", ROLE)):
-                out.append(Event(self._after_eom or "content", _unmark(text)))
+                out.append(self._emit_text(self._after_eom or "content", _unmark(text)))
         self.buf = ""
         return out
 

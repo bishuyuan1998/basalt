@@ -238,19 +238,19 @@ class ToolMarkupHold:
         self._text_parts.clear()
         self._close_tail = ""
 
-    def _push_content(self, text: str, out: list) -> None:
+    def _push_content(self, text: str, out: list, phase: str | None = None) -> None:
         while text:
             if not self.held:
                 at, probing, line_start = self._opener(text) if self.armed else (-1, False, False)
                 if at < 0:
-                    out.append(self._send(Event("content", text)))
+                    out.append(self._send(Event("content", text, phase=phase)))
                     return
                 if at:
-                    out.append(self._send(Event("content", text[:at])))
+                    out.append(self._send(Event("content", text[:at], phase=phase)))
                 text = text[at:]
                 self._probing = probing
                 self._probe_line_start = line_start
-            self.held.append(Event("content", text))
+            self.held.append(Event("content", text, phase=phase))
             self._text_parts.append(text)
             if self._probing:
                 held = self.text
@@ -272,7 +272,7 @@ class ToolMarkupHold:
                         out += self.release()
                         return
                     self._clear_held()
-                    out.append(self._send(Event("content", held[:nxt])))
+                    out.append(self._send(Event("content", held[:nxt], phase=phase)))
                     text = held[nxt:]
                     continue
             if not self.closed:                         # until a closer arrives the block is open: held, no scan
@@ -292,12 +292,15 @@ class ToolMarkupHold:
                 out += self.release()
                 out.append(ev)
                 continue
+            phase = getattr(ev, "phase", None)
+            if self.held and getattr(self.held[0], "phase", None) != phase:
+                out += self.release()
             text = ev.text or ""
             if not text:
                 if not self.held:
                     out.append(self._send(ev))
                 continue
-            self._push_content(text, out)
+            self._push_content(text, out, phase)
         return out
 
     def split(self, at: int) -> list:
@@ -310,10 +313,11 @@ class ToolMarkupHold:
                 out.append(self._send(ev))
                 taken += len(text)
                 continue
+            phase = getattr(ev, "phase", None)
             head, tail = text[:at - taken], text[at - taken:]
             if head:
-                out.append(self._send(Event("content", head)))
-            rest = ([Event("content", tail)] if tail else []) + self.held[i + 1:]
+                out.append(self._send(Event("content", head, phase=phase)))
+            rest = ([Event("content", tail, phase=phase)] if tail else []) + self.held[i + 1:]
             break
         self.held = rest
         self.text = self.text[at:]
