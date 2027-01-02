@@ -438,6 +438,46 @@ class ThinkingWrapUp(unittest.TestCase):
                 self.assertEqual((msgs2[0]["phase"], msgs2[0]["content"][0]["text"]), ("commentary", "Checking."))
                 self.assertEqual((msgs2[1]["phase"], msgs2[1]["content"][0]["text"]), ("final_answer", "Plain text."))
 
+    def test_omitted_message_marker_after_commentary_header_splits_and_continues(self):
+        from serve.api.response_events import Assembler
+        from serve.models.museglimmer import GlimmerParser
+        from serve.tests.test_museglimmer_dialect import written
+
+        # Real-world failure mode: model writes `to=commentary::browser-complete{...}` omitting `<|message|>`.
+        first = (
+            " to=self" + MESSAGE + "plan" + EOM + START
+            + 'assistant to=commentary::browser-complete{title="Verified browser search result"}' + EOT
+        )
+        prompts, events, done = self._run([first, "Final browser summary." + EOT], tools=WEATHER,
+                                          reasoning_budget=0, max_new=300)
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[1].endswith(EOM + START + "assistant to=user" + MESSAGE))
+        self.assertEqual(done["finish"], "stop")
+        asm = Assembler({}, "muse-glimmer-1.5-30b", 10, {}, False)
+        for ev in events:
+            asm.feed(ev)
+        asm.close()
+        msgs = [it for it in asm.snapshot()["output"] if it["type"] == "message"]
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual((msgs[0]["phase"], msgs[0]["content"][0]["text"]),
+                         ("commentary", '::browser-complete{title="Verified browser search result"}'))
+        self.assertEqual((msgs[1]["phase"], msgs[1]["content"][0]["text"]),
+                         ("final_answer", "Final browser summary."))
+
+        # Tools whose names share a prefix with built-in channels must still parse as tool calls.
+        prefixed = [{"name": "commentary_helper", "parameters": {"type": "object", "properties": {}}}]
+        call_reply = (
+            " to=commentary_helper" + MESSAGE
+            + '<atem:function_calls>\n<atem:invoke name="commentary_helper"></atem:invoke>\n</atem:function_calls>'
+            + EOT
+        )
+        p = GlimmerParser(True, prefixed)
+        evs = []
+        for ch in written(call_reply):
+            evs += p.feed(ch)
+        evs += p.finish()
+        self.assertIn(("call", "commentary_helper", {}), merged(evs))
+
 
 if __name__ == "__main__":
     unittest.main()

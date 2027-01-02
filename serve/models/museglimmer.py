@@ -76,6 +76,12 @@ _SUPPORTED_EMPTY_SCHEMA_URIS = frozenset({
     "https://json-schema.org/draft/2020-12/schema",
 })
 _EXPLICIT_TO_HEADER = re.compile(rf"(?:{ROLE}\s+)?to=({_IDENT}(?:\.{_IDENT})*)(?:{_CONSTRAIN}{_IDENT})?")
+# Built-in text/thought header where the model omitted `<|message|>` and started the body directly
+# (e.g. `assistant to=commentary::browser-complete{...}` or `assistant to=user\nAnswer`).
+_OMITTED_MESSAGE_HEADER = re.compile(
+    rf"^\s*(?:{ROLE}\s+)?to=(commentary|user|self|final)(?:{_CONSTRAIN}{_IDENT})?"
+    r"(?=[ \t]*\n[ \t]*[^\s\uD800-\uD803]|[^A-Za-z0-9_\-.\s\uD800-\uD803])"
+)
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
 _BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to=({_RECIPIENT})(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
 _BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
@@ -410,6 +416,19 @@ class GlimmerParser:
             self._after_eom = None
             return True
         if at < 0:
+            m_omitted = _OMITTED_MESSAGE_HEADER.match(b)
+            if m_omitted and not (m_omitted.group(1) == "final" and "final" in self.tools):
+                recipient = m_omitted.group(1)
+                self._after_eom = None
+                self.buf = b[m_omitted.end():]
+                self.recipient = recipient
+                self._explicit_to = True
+                self._prev_word = False
+                if recipient == "self" or recipient == "commentary" and self.json_answer:
+                    self.state = "reasoning"
+                else:
+                    self.state = "content"
+                return True
             return False
         self._after_eom = None
         head = _unmark(b[:at]).strip()
