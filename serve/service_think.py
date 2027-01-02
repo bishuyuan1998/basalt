@@ -291,79 +291,72 @@ class ThinkWatch:
             self._lines.popleft()
 
     def _feed_flat_units(self, seg: str) -> None:
-        """Track single-line {...} records (including nested objects) and ;-statements, ignoring quoted delimiters."""
-        if (not self._rec_depth and not self._in_str
-                and "{" not in seg and "}" not in seg and ";" not in seg and '"' not in seg):
+        """Track single-line ;-statements and {...} records (with double-quoted strings inside records)."""
+        if ";" not in seg:
             self._stmt_sh.feed(seg)
-            return
-        i = 0
-        n = len(seg)
-        stack = self._rec_stack
-        while i < n:
-            if self._in_str:
-                j = i
-                while j < n:
-                    c = seg[j]
-                    if self._str_esc:
-                        self._str_esc = False
-                    elif c == "\\":
-                        self._str_esc = True
-                    elif c == '"':
-                        j += 1
-                        self._in_str = False
-                        break
-                    j += 1
-                chunk = seg[i:j]
-                if stack:
-                    for sh in stack:
-                        sh.feed(chunk)
-                else:
-                    self._stmt_sh.feed(chunk)
-                i = j
-                continue
-            ch = seg[i]
-            if ch == '"':
-                self._in_str = True
-                if stack:
-                    for sh in stack:
-                        sh.feed('"')
-                else:
-                    self._stmt_sh.feed('"')
-                i += 1
-            elif ch == "{":
-                self._rec_depth += 1
-                if self._rec_depth <= _REC_MAX_DEPTH:
-                    stack.append(_SpanHash())
-                for sh in stack:
-                    sh.feed("{")
-                i += 1
-            elif ch == "}" and self._rec_depth:
-                for sh in stack:
-                    sh.feed("}")
-                d = self._rec_depth
-                self._rec_depth -= 1
-                if d <= _REC_MAX_DEPTH and stack:
-                    _, _, rlen, rdig = stack.pop().finish()
-                    if rlen:
-                        self._records.append((self._tok_n, d, rlen, rdig))
-                i += 1
-            elif ch == ";" and self._rec_depth == 0:
+        else:
+            parts = seg.split(";")
+            for part in parts[:-1]:
+                self._stmt_sh.feed(part)
                 self._stmt_sh.feed(";")
                 _, _, slen, sdig = self._stmt_sh.finish()
                 if slen > 1:
                     self._stmts.append((self._tok_n, slen, sdig))
-                i += 1
-            else:
-                j = i + 1
-                while j < n and seg[j] not in '{};"':
-                    j += 1
-                chunk = seg[i:j]
-                if stack:
+            if parts[-1]:
+                self._stmt_sh.feed(parts[-1])
+        if self._rec_depth or "{" in seg:
+            i, n, stack = 0, len(seg), self._rec_stack
+            while i < n:
+                if self._in_str:
+                    j = i
+                    while j < n:
+                        c = seg[j]
+                        if self._str_esc:
+                            self._str_esc = False
+                        elif c == "\\":
+                            self._str_esc = True
+                        elif c == '"':
+                            j += 1
+                            self._in_str = False
+                            break
+                        j += 1
+                    chunk = seg[i:j]
                     for sh in stack:
                         sh.feed(chunk)
+                    i = j
+                    continue
+                ch = seg[i]
+                if ch == '"' and self._rec_depth:
+                    self._in_str = True
+                    for sh in stack:
+                        sh.feed('"')
+                    i += 1
+                elif ch == "{":
+                    self._rec_depth += 1
+                    if self._rec_depth <= _REC_MAX_DEPTH:
+                        stack.append(_SpanHash())
+                    for sh in stack:
+                        sh.feed("{")
+                    i += 1
+                elif ch == "}" and self._rec_depth:
+                    for sh in stack:
+                        sh.feed("}")
+                    d = self._rec_depth
+                    self._rec_depth -= 1
+                    if d <= _REC_MAX_DEPTH and stack:
+                        _, _, rlen, rdig = stack.pop().finish()
+                        if rlen:
+                            self._records.append((self._tok_n, d, rlen, rdig))
+                    i += 1
                 else:
-                    self._stmt_sh.feed(chunk)
-                i = j
+                    j = i + 1
+                    while j < n and seg[j] not in '{}"':
+                        j += 1
+                    if stack:
+                        chunk = seg[i:j]
+                        for sh in stack:
+                            sh.feed(chunk)
+                    i = j
         while self._records and self._tok_n - self._records[0][0] > self._span:
             self._records.popleft()
         while self._stmts and self._tok_n - self._stmts[0][0] > self._span:

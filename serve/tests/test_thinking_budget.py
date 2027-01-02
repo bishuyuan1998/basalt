@@ -469,6 +469,14 @@ class ThinkingBudget(unittest.TestCase):
         self.assertIsNotNone(replay(json.dumps(make_accounts(True, "{"))))
         self.assertIsNone(replay(json.dumps({"accounts": make_accounts(False, '{"k":"}"}')})))
         self.assertIsNotNone(replay(json.dumps({"accounts": make_accounts(True, '{"k":"}"}')})))
+        # 4. Unmatched '"' before rows (e.g. inch mark) and single-quoted '{' in SQL rows, plus repeat controls
+        self.assertIsNone(replay('The 27" monitor rows: ' + json.dumps(make_accounts(False, "sync"))))
+        self.assertIsNotNone(replay('The 27" monitor rows: ' + json.dumps(make_accounts(True, "sync"))))
+        self.assertIsNone(replay('The 27" monitor rows: ' + " ".join(sql_tmpl % i for i in range(100))))
+        self.assertIsNotNone(replay('The 27" monitor rows: ' + " ".join(sql_tmpl % 0 for _ in range(100))))
+        sql_brace = sql_tmpl.replace("state = 'processed'", "state = '{'")
+        self.assertIsNone(replay(" ".join(sql_brace % i for i in range(100))))
+        self.assertIsNotNone(replay(" ".join(sql_brace % 0 for _ in range(100))))
 
     def test_the_watch_starts_anew_behind_the_thinking(self):
         from serve.service_think import ThinkWatch
